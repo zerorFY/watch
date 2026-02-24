@@ -17,13 +17,131 @@ const MANDATORY_ITEM_ID = 'reading30';
 const WATCH_GOAL = 100;
 const PASSWORD = '0730';
 
-const START_DATE = new Date(2026, 1, 22); // Feb 22, 2026 (Sunday)
+const START_DATE = new Date(2026, 1, 22); // Feb 22, 2026
 const END_DATE = new Date(2026, 11, 31);  // Dec 31, 2026
 
 let currentWeekOffset = 0;
 let savedTotalScore = null;
 let pinBuffer = '';
-let pendingChanges = {}; // Track unsaved checkbox changes for current week
+let pendingChanges = {};
+
+// ===== Modification Log =====
+// Stored in localStorage as an array of {timestamp, weekOffset, day, dayDate, items, dailyScore}
+const LOG_KEY = 'freya_modification_log';
+
+function loadLog() {
+    const stored = localStorage.getItem(LOG_KEY);
+    return stored ? JSON.parse(stored) : [];
+}
+
+function saveLog(log) {
+    localStorage.setItem(LOG_KEY, JSON.stringify(log));
+}
+
+function addLogEntry(weekOffset, dayIndex, dayDate, weekData) {
+    const log = loadLog();
+    const checkedItems = ITEMS.filter(item => weekData[dayIndex][item.id]).map(item => item.label);
+    const dailyScore = calcDailyScore(weekData[dayIndex]);
+
+    log.push({
+        timestamp: new Date().toISOString(),
+        week: weekOffset + 1,
+        day: DAY_NAMES[dayIndex],
+        date: dayDate,
+        items: checkedItems.join(', '),
+        itemCount: checkedItems.length,
+        dailyScore: dailyScore,
+    });
+
+    saveLog(log);
+}
+
+// ===== CSV Export =====
+
+function exportCSV() {
+    // Build full data: all weeks from start to current
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const maxWeek = getMaxWeekOffset();
+    const rows = [];
+
+    // Header
+    const header = ['Date', 'Day', 'Week'];
+    ITEMS.forEach(item => header.push(item.label));
+    header.push('Items Done', 'Daily Score');
+    rows.push(header);
+
+    // Data rows
+    for (let w = 0; w <= maxWeek; w++) {
+        const weekDates = getWeekDates(w);
+        if (weekDates[0] > today) break;
+
+        const weekData = loadWeekData(w);
+        for (let d = 0; d < 7; d++) {
+            if (isFutureDate(weekDates[d])) continue;
+            const row = [];
+            row.push(formatDateFull(weekDates[d]));
+            row.push(DAY_NAMES[d]);
+            row.push(`Week ${w + 1}`);
+
+            let count = 0;
+            ITEMS.forEach(item => {
+                const checked = weekData[d][item.id] ? 1 : 0;
+                row.push(checked);
+                if (checked) count++;
+            });
+
+            row.push(count);
+            row.push(calcDailyScore(weekData[d]));
+            rows.push(row);
+        }
+    }
+
+    // Add summary row
+    rows.push([]);
+    rows.push(['Total Score (including base 8)', '', '', '', '', '', '', '', '', calcTotalScore()]);
+
+    // Add modification log
+    const log = loadLog();
+    if (log.length > 0) {
+        rows.push([]);
+        rows.push(['=== Modification Log ===']);
+        rows.push(['Timestamp', 'Week', 'Day', 'Date', 'Items Checked', 'Item Count', 'Score']);
+        log.forEach(entry => {
+            rows.push([
+                entry.timestamp,
+                `Week ${entry.week}`,
+                entry.day,
+                entry.date,
+                entry.items,
+                entry.itemCount,
+                entry.dailyScore,
+            ]);
+        });
+    }
+
+    // Convert to CSV string
+    const csvContent = rows.map(row =>
+        row.map(cell => {
+            const str = String(cell);
+            if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+                return '"' + str.replace(/"/g, '""') + '"';
+            }
+            return str;
+        }).join(',')
+    ).join('\n');
+
+    // Add BOM for Excel to recognize UTF-8
+    const bom = '\uFEFF';
+    const blob = new Blob([bom + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Freya_Learning_Tracker_${formatDateFull(new Date())}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+}
 
 // ===== Utility Functions =====
 
@@ -118,9 +236,22 @@ function calcTotalScore() {
     return total;
 }
 
-// ===== Password Lock =====
+// ===== Password Dialog =====
 
-function initLockScreen() {
+function showPasswordDialog() {
+    pinBuffer = '';
+    updatePinDots();
+    document.getElementById('lockError').textContent = '';
+    document.getElementById('passwordOverlay').classList.add('active');
+}
+
+function hidePasswordDialog() {
+    document.getElementById('passwordOverlay').classList.remove('active');
+    pinBuffer = '';
+    updatePinDots();
+}
+
+function initPasswordPad() {
     const numpad = document.querySelector('.numpad');
     numpad.addEventListener('click', (e) => {
         const btn = e.target.closest('.numpad-btn');
@@ -142,15 +273,10 @@ function initLockScreen() {
 
                 if (pinBuffer.length === 4) {
                     if (pinBuffer === PASSWORD) {
-                        // Unlock
-                        document.getElementById('lockOverlay').classList.add('unlocked');
-                        setTimeout(() => {
-                            document.getElementById('lockOverlay').style.display = 'none';
-                            document.getElementById('mainApp').style.display = 'block';
-                        }, 500);
+                        hidePasswordDialog();
+                        performSave();
                     } else {
-                        // Wrong password
-                        document.getElementById('lockError').textContent = 'Wrong password!';
+                        document.getElementById('lockError').textContent = 'Wrong password! Try again.';
                         document.querySelectorAll('.pin-dot').forEach(d => d.classList.add('error'));
                         setTimeout(() => {
                             pinBuffer = '';
@@ -162,38 +288,103 @@ function initLockScreen() {
             }
         }
     });
+
+    document.getElementById('cancelPassword').addEventListener('click', hidePasswordDialog);
+    document.getElementById('passwordOverlay').addEventListener('click', (e) => {
+        if (e.target === e.currentTarget) hidePasswordDialog();
+    });
 }
 
 function updatePinDots() {
     for (let i = 0; i < 4; i++) {
-        const dot = document.getElementById('dot' + i);
-        dot.classList.toggle('filled', i < pinBuffer.length);
+        document.getElementById('dot' + i).classList.toggle('filled', i < pinBuffer.length);
     }
 }
 
-// ===== Watch Animation =====
+// ===== Save Logic =====
+
+function performSave() {
+    const weekData = loadWeekData(currentWeekOffset);
+    const weekDates = getWeekDates(currentWeekOffset);
+
+    // Apply pending changes
+    const changedDays = new Set();
+    for (const key in pendingChanges) {
+        const [day, itemId] = key.split('|');
+        weekData[day][itemId] = pendingChanges[key];
+        changedDays.add(parseInt(day));
+    }
+
+    const oldScore = savedTotalScore;
+
+    saveWeekData(currentWeekOffset, weekData);
+
+    // Log each changed day
+    changedDays.forEach(d => {
+        addLogEntry(currentWeekOffset, d, formatDateFull(weekDates[d]), weekData);
+    });
+
+    pendingChanges = {};
+
+    // Update button
+    const btn = document.getElementById('confirmBtn');
+    btn.classList.add('saved');
+    btn.querySelector('.confirm-btn-text').textContent = 'Saved! ✨';
+    btn.querySelector('.confirm-btn-icon').textContent = '🎉';
+
+    setTimeout(() => {
+        btn.classList.remove('saved');
+        btn.querySelector('.confirm-btn-text').textContent = 'Confirm & Save';
+        btn.querySelector('.confirm-btn-icon').textContent = '✅';
+    }, 2500);
+
+    // Update hint
+    document.getElementById('confirmHint').textContent =
+        '📝 Check today\'s completed items, then press confirm to save!';
+
+    renderTracker(false);
+
+    // Check score change for animation
+    const newScore = calcTotalScore();
+    if (newScore > oldScore) {
+        setTimeout(() => showWatchAnimation(newScore), 500);
+    }
+
+    savedTotalScore = newScore;
+}
+
+// ===== Watch Animation (~10 seconds, 4 phases) =====
 
 function showWatchAnimation(newTotal) {
     const overlay = document.getElementById('watchModal');
-    const stage1 = document.getElementById('watchStage1');
-    const stage2 = document.getElementById('watchStage2');
+    const phase1 = document.getElementById('watchPhase1');
+    const phase2 = document.getElementById('watchPhase2');
+    const phase3 = document.getElementById('watchPhase3');
+    const phase4 = document.getElementById('watchPhase4');
+
     const fragmentCount = Math.min(newTotal, WATCH_GOAL);
     const remaining = WATCH_GOAL - fragmentCount;
 
-    // Reset stages
-    stage1.style.display = 'block';
-    stage1.style.opacity = '1';
-    stage2.style.display = 'none';
-    stage2.style.opacity = '0';
+    // Reset all
+    [phase1, phase2, phase3, phase4].forEach(p => {
+        p.style.display = 'none';
+        p.style.opacity = '0';
+    });
 
-    // Reset watch animation by re-inserting the element
-    const assembleEl = stage1.querySelector('.watch-assemble');
-    const parent = assembleEl.parentNode;
-    const clone = assembleEl.cloneNode(true);
-    parent.replaceChild(clone, assembleEl);
+    // Phase 1: Star gathering
+    phase1.style.display = 'block';
+    setTimeout(() => { phase1.style.opacity = '1'; }, 50);
+    createGatheringStars();
 
-    // Update fragment info
+    // Fire confetti immediately
+    fireConfetti();
+
+    // Show overlay
+    overlay.classList.add('active');
+
+    // Update content for later phases
     document.getElementById('modalFragmentCount').textContent = `${fragmentCount} / ${WATCH_GOAL}`;
+    document.getElementById('modalFragmentCount2').textContent = `${fragmentCount} / ${WATCH_GOAL} fragments`;
 
     if (fragmentCount >= WATCH_GOAL) {
         document.getElementById('modalTitle').textContent = '🎉 CONGRATULATIONS! 🎉';
@@ -202,7 +393,7 @@ function showWatchAnimation(newTotal) {
     } else {
         document.getElementById('modalTitle').textContent = '✨ New Watch Fragment! ✨';
         document.getElementById('modalText').textContent =
-            `Amazing job, Freya! ${remaining} more fragment${remaining !== 1 ? 's' : ''} to go!`;
+            `Amazing job, Freya! Only ${remaining} more fragment${remaining !== 1 ? 's' : ''} to go!`;
     }
 
     // Build fragment grid
@@ -217,38 +408,88 @@ function showWatchAnimation(newTotal) {
         grid.appendChild(piece);
     }
 
-    // Show overlay
-    overlay.classList.add('active');
-
-    // Fire confetti
-    fireConfetti();
-
-    // Add sparkles to watch
+    // Phase 2: Watch assembly (at 2.5s)
     setTimeout(() => {
-        const sparkleContainer = document.getElementById('sparkleContainer') || clone.querySelector('.sparkle-container');
-        addSparkles(sparkleContainer);
-    }, 1200);
-
-    // Transition: stage1 (watch assembles, ~2.5s) → stage2 (fragment info, 2s) → auto-close
-    setTimeout(() => {
-        // Fade from watch to fragment info
-        stage1.style.opacity = '0';
+        phase1.style.opacity = '0';
         setTimeout(() => {
-            stage1.style.display = 'none';
-            stage2.style.display = 'block';
-            setTimeout(() => { stage2.style.opacity = '1'; }, 50);
-        }, 400);
+            phase1.style.display = 'none';
+
+            // Clone phase2's watch-assemble to reset CSS animations
+            const assembleEl = phase2.querySelector('.watch-assemble');
+            if (assembleEl) {
+                const clone = assembleEl.cloneNode(true);
+                assembleEl.parentNode.replaceChild(clone, assembleEl);
+            }
+
+            phase2.style.display = 'block';
+            setTimeout(() => { phase2.style.opacity = '1'; }, 50);
+
+            // Add sparkles at 1.5s into phase 2
+            setTimeout(() => {
+                const sc = document.getElementById('sparkleContainer') ||
+                    phase2.querySelector('.sparkle-container');
+                addSparkles(sc);
+            }, 1500);
+        }, 500);
     }, 2500);
 
-    // Auto-dismiss after total ~7s (2.5s watch + 0.4s transition + 2s fragment + 2s hold)
+    // Phase 3: Celebration (at 6.5s)
+    setTimeout(() => {
+        phase2.style.opacity = '0';
+        setTimeout(() => {
+            phase2.style.display = 'none';
+            phase3.style.display = 'block';
+            setTimeout(() => { phase3.style.opacity = '1'; }, 50);
+            fireConfetti(); // Second confetti wave
+        }, 500);
+    }, 6500);
+
+    // Phase 4: Fragment grid (at 9s)
+    setTimeout(() => {
+        phase3.style.opacity = '0';
+        setTimeout(() => {
+            phase3.style.display = 'none';
+            phase4.style.display = 'block';
+            setTimeout(() => { phase4.style.opacity = '1'; }, 50);
+        }, 400);
+    }, 9000);
+
+    // Auto-dismiss at ~12s (fragment grid shows for ~2.5s)
     setTimeout(() => {
         overlay.classList.remove('active');
-    }, 7000);
+    }, 12000);
+}
+
+function createGatheringStars() {
+    const burst = document.getElementById('starBurst');
+    burst.innerHTML = '';
+    const emojis = ['⭐', '✨', '💫', '🌟', '⭐', '✨', '💫', '🌟', '✦', '✧', '⭐', '✨'];
+    const positions = [
+        { sx: '-80px', sy: '-60px' }, { sx: '120px', sy: '-50px' },
+        { sx: '-60px', sy: '100px' }, { sx: '100px', sy: '90px' },
+        { sx: '0px', sy: '-90px' }, { sx: '-100px', sy: '20px' },
+        { sx: '130px', sy: '30px' }, { sx: '40px', sy: '110px' },
+        { sx: '-90px', sy: '-20px' }, { sx: '110px', sy: '-80px' },
+        { sx: '-50px', sy: '60px' }, { sx: '80px', sy: '-30px' },
+    ];
+
+    positions.forEach((pos, i) => {
+        const star = document.createElement('div');
+        star.className = 'gathering-star';
+        star.textContent = emojis[i % emojis.length];
+        star.style.setProperty('--sx', pos.sx);
+        star.style.setProperty('--sy', pos.sy);
+        star.style.animationDelay = (i * 0.15) + 's';
+        star.style.left = '50%';
+        star.style.top = '50%';
+        burst.appendChild(star);
+    });
 }
 
 function addSparkles(container) {
     if (!container) return;
-    const sparkles = ['✨', '⭐', '💫', '🌟', '✦', '✧'];
+    container.innerHTML = '';
+    const sparkles = ['✨', '⭐', '💫', '🌟', '✦', '✧', '💖', '🎀'];
     const positions = [
         { x: '10%', y: '20%', tx: '-30px', ty: '-40px' },
         { x: '85%', y: '15%', tx: '30px', ty: '-35px' },
@@ -268,7 +509,7 @@ function addSparkles(container) {
         spark.style.top = pos.y;
         spark.style.setProperty('--tx', pos.tx);
         spark.style.setProperty('--ty', pos.ty);
-        spark.style.animationDelay = (0.2 + i * 0.12) + 's';
+        spark.style.animationDelay = (0.2 + i * 0.15) + 's';
         container.appendChild(spark);
     });
 }
@@ -276,14 +517,14 @@ function addSparkles(container) {
 function fireConfetti() {
     const container = document.getElementById('confettiContainer');
     container.innerHTML = '';
-    const colors = ['#FFD700', '#C850C0', '#F5A0CB', '#E8D5F5', '#7B2D8E', '#FF69B4', '#FFA500'];
+    const colors = ['#FFD700', '#C850C0', '#F5A0CB', '#E8D5F5', '#7B2D8E', '#FF69B4', '#FFA500', '#FF1493'];
 
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 60; i++) {
         const c = document.createElement('div');
         c.className = 'confetti';
         c.style.left = Math.random() * 100 + '%';
-        c.style.animationDelay = Math.random() * 1.2 + 's';
-        c.style.animationDuration = (2 + Math.random() * 2) + 's';
+        c.style.animationDelay = Math.random() * 1.5 + 's';
+        c.style.animationDuration = (2.5 + Math.random() * 2.5) + 's';
         c.style.background = colors[Math.floor(Math.random() * colors.length)];
         c.style.borderRadius = Math.random() > 0.5 ? '50%' : '2px';
         c.style.width = (6 + Math.random() * 10) + 'px';
@@ -291,58 +532,7 @@ function fireConfetti() {
         container.appendChild(c);
     }
 
-    setTimeout(() => { container.innerHTML = ''; }, 5000);
-}
-
-// ===== Confirm Dialog =====
-
-function showConfirmDialog() {
-    document.getElementById('confirmDialog').classList.add('active');
-}
-
-function hideConfirmDialog() {
-    document.getElementById('confirmDialog').classList.remove('active');
-}
-
-function onConfirmSave() {
-    hideConfirmDialog();
-
-    // Save the current pending data
-    const weekData = loadWeekData(currentWeekOffset);
-
-    // Apply pending changes
-    for (const key in pendingChanges) {
-        const [day, itemId] = key.split('|');
-        weekData[day][itemId] = pendingChanges[key];
-    }
-
-    const oldScore = savedTotalScore;
-
-    saveWeekData(currentWeekOffset, weekData);
-    pendingChanges = {};
-
-    // Update button state
-    const btn = document.getElementById('confirmBtn');
-    btn.classList.add('saved');
-    btn.querySelector('.confirm-btn-text').textContent = 'Saved! ✨';
-    btn.querySelector('.confirm-btn-icon').textContent = '🎉';
-
-    setTimeout(() => {
-        btn.classList.remove('saved');
-        btn.querySelector('.confirm-btn-text').textContent = 'Confirm & Save';
-        btn.querySelector('.confirm-btn-icon').textContent = '✅';
-    }, 2000);
-
-    // Re-render with saved data
-    renderTracker(false);
-
-    // Check if score increased -> show watch animation
-    const newScore = calcTotalScore();
-    if (newScore > oldScore) {
-        setTimeout(() => showWatchAnimation(newScore), 400);
-    }
-
-    savedTotalScore = newScore;
+    setTimeout(() => { container.innerHTML = ''; }, 6000);
 }
 
 // ===== Rendering =====
@@ -350,10 +540,8 @@ function onConfirmSave() {
 function renderTracker(keepPending) {
     const weekDates = getWeekDates(currentWeekOffset);
     const weekData = loadWeekData(currentWeekOffset);
-    const startDate = weekDates[0];
-    const endDate = weekDates[6];
 
-    // Apply pending changes for display (if keeping)
+    // Apply pending for display
     const displayData = JSON.parse(JSON.stringify(weekData));
     if (keepPending) {
         for (const key in pendingChanges) {
@@ -362,14 +550,12 @@ function renderTracker(keepPending) {
         }
     }
 
-    // Week label
     document.getElementById('weekLabel').textContent =
-        `📅 Week ${currentWeekOffset + 1} · ${formatDate(startDate)} - ${formatDate(endDate)}`;
+        `📅 Week ${currentWeekOffset + 1} · ${formatDate(weekDates[0])} - ${formatDate(weekDates[6])}`;
 
     const tbody = document.getElementById('trackerBody');
     tbody.innerHTML = '';
 
-    // Item rows
     ITEMS.forEach(item => {
         const tr = document.createElement('tr');
 
@@ -404,7 +590,7 @@ function renderTracker(keepPending) {
         tbody.appendChild(tr);
     });
 
-    // Score row (based on display data)
+    // Score row
     const scoreTr = document.createElement('tr');
     scoreTr.className = 'score-row';
 
@@ -427,7 +613,7 @@ function renderTracker(keepPending) {
 
     tbody.appendChild(scoreTr);
 
-    // Update header columns
+    // Headers
     const ths = document.getElementById('headerRow').querySelectorAll('.day-header');
     ths.forEach((th, i) => {
         th.className = 'day-header' + (isToday(weekDates[i]) ? ' today-header' : '');
@@ -435,7 +621,6 @@ function renderTracker(keepPending) {
         th.querySelector('.day-date').textContent = formatDate(weekDates[i]);
     });
 
-    // Update total score display
     updateTotalScoreDisplay();
     updateWeekProgress(displayData, weekDates);
     updateWatchProgress();
@@ -480,12 +665,9 @@ function updateWatchProgress() {
 function onCheckboxToggle(e) {
     const day = e.target.dataset.day;
     const itemId = e.target.dataset.item;
-    const key = `${day}|${itemId}`;
-    pendingChanges[key] = e.target.checked;
-
-    // Show hint
+    pendingChanges[`${day}|${itemId}`] = e.target.checked;
     document.getElementById('confirmHint').textContent =
-        '📝 You have unsaved changes — press Confirm to save!';
+        '⚠️ You have unsaved changes — press Confirm to save!';
 }
 
 function prevWeek() {
@@ -507,15 +689,16 @@ function nextWeek() {
 function getCurrentWeekOffset() {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const start = new Date(START_DATE); start.setHours(0, 0, 0, 0);
-    const diff = today.getTime() - start.getTime();
-    return Math.max(0, Math.min(Math.floor(diff / (7 * 24 * 60 * 60 * 1000)), getMaxWeekOffset()));
+    return Math.max(0, Math.min(
+        Math.floor((today - start) / (7 * 24 * 60 * 60 * 1000)),
+        getMaxWeekOffset()
+    ));
 }
 
 // ===== Init =====
 
 document.addEventListener('DOMContentLoaded', () => {
-    // Init lock screen
-    initLockScreen();
+    initPasswordPad();
 
     currentWeekOffset = getCurrentWeekOffset();
     savedTotalScore = calcTotalScore();
@@ -524,15 +707,16 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('prevWeek').addEventListener('click', prevWeek);
     document.getElementById('nextWeek').addEventListener('click', nextWeek);
 
-    // Confirm button
-    document.getElementById('confirmBtn').addEventListener('click', showConfirmDialog);
-
-    // Confirm dialog buttons
-    document.getElementById('dialogOk').addEventListener('click', onConfirmSave);
-    document.getElementById('dialogCancel').addEventListener('click', hideConfirmDialog);
-
-    // Close confirm dialog on overlay click
-    document.getElementById('confirmDialog').addEventListener('click', (e) => {
-        if (e.target === e.currentTarget) hideConfirmDialog();
+    // Confirm button → show password
+    document.getElementById('confirmBtn').addEventListener('click', () => {
+        if (Object.keys(pendingChanges).length === 0) {
+            document.getElementById('confirmHint').textContent =
+                '📝 No changes to save. Check some items first!';
+            return;
+        }
+        showPasswordDialog();
     });
+
+    // Export button
+    document.getElementById('exportBtn').addEventListener('click', exportCSV);
 });
